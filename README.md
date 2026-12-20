@@ -1,48 +1,47 @@
 # Kumparan Articles Pipeline
 
-Pipeline `articles` dari Supabase (Postgres) ke Databricks (Delta, Unity Catalog `kumparan`), dengan dua layer: **bronze** dan **silver**.
+`articles` pipeline from Supabase (Postgres) to Databricks (Delta, Unity Catalog `kumparan`), with two layers: **bronze** and **silver**.
 
-## Struktur repo
+## Repo structure
 
 ```
 .
-├── common.py              # library fungsi (di-%run oleh semua notebook lain)
-├── feeding_source.py      # isi source (Supabase) dengan data uji
+├── common.py              # function library (%run by all other notebooks)
+├── feeding_source.py      # populates the source (Supabase) with test data
 ├── bronze/
-│   ├── full_reload.py     # snapshot lengkap per tahun -> bronze
-│   └── incremental.py     # window updated_at -> bronze (hourly / catchup)
+│   ├── full_reload.py     # full per-year snapshot -> bronze
+│   └── incremental.py     # updated_at window -> bronze (hourly / catchup)
 └── silver/
-    ├── full_reload.py     # bangun ulang silver dari bronze
-    └── incremental.py     # sinkron perubahan bronze -> silver
+    ├── full_reload.py     # rebuilds silver from bronze
+    └── incremental.py     # syncs bronze changes -> silver
 ```
 
 # Kumparan Articles Pipeline
 
-Pipeline `articles` dari Supabase (Postgres) ke Databricks (Delta) dengan dua layer: **bronze** dan **silver**.
+`articles` pipeline from Supabase (Postgres) to Databricks (Delta) with two layers: **bronze** and **silver**.
 
-## Script
+## Scripts
 
-| Script | Fungsi |
+| Script | Purpose |
 |---|---|
-| `common.py` | Kumpulan fungsi yang dipakai semua notebook: koneksi ke Supabase, MERGE ke Delta, run log, dan lock |
-| `feeding_source.py` | Mengisi tabel source di Supabase dengan data uji (1 juta artikel, 2016 sampai sekarang). 
-| `bronze/full_reload.py` | Memuat ulang bronze dari source per tahun. Dipakai untuk initial load dan sinkronisasi berkala (termasuk row yang sudah hard delete di source) |
-| `bronze/incremental.py` | Memuat perubahan source ke bronze. Ada 2 mode :  jam (`hourly`) dan harian (`catchup`) | 
-| `silver/full_reload.py` | Membangun ulang silver dari bronze. Menghapus data dengan kolom deleted_at NOT NULL yang ada di bronze |
-| `silver/incremental.py` | Menyinkronkan perubahan bronze ke silver. Menghapus data dengan kolom deleted_at NOT NULL yang ada di bronze |
+| `common.py` | Shared functions used by all notebooks: Supabase connection, MERGE into Delta, run log, and lock |
+| `feeding_source.py` | Populates the source table in Supabase with test data (1 million articles, 2016 to present) |
+| `bronze/full_reload.py` | Reloads bronze from the source per year. Used for the initial load and periodic synchronization (including rows that have been hard deleted in the source) |
+| `bronze/incremental.py` | Loads source changes into bronze. Two modes: hourly (`hourly`) and daily (`catchup`) |
+| `silver/full_reload.py` | Rebuilds silver from bronze. Removes records whose `deleted_at` is NOT NULL in bronze |
+| `silver/incremental.py` | Syncs bronze changes into silver. Removes records whose `deleted_at` is NOT NULL in bronze |
 
-## Tabel
+## Tables
 
-| Tabel | Isi |
+| Table | Contents |
 |---|---|
 | `public.kumparan_articles` (Supabase) | Source |
-| `kumparan.bronze.articles` | Salinan source apa adanya, termasuk artikel yang soft delete |
-| `kumparan.silver.articles` | Artikel aktif saja, siap dipakai untuk analitik |
-| `kumparan.bronze._run_log` | Log setiap run (waktu, window, jumlah row, status) |
-| `kumparan.bronze._stage_articles` | Tabel transit sementara sebelum MERGE |
-
+| `kumparan.bronze.articles` | As-is copy of the source, including soft-deleted articles |
+| `kumparan.silver.articles` | Active articles only, ready for analytics |
+| `kumparan.bronze._run_log` | Log of every run (time, window, row counts, status) |
+| `kumparan.bronze._stage_articles` | Temporary staging table before MERGE |
 
 ## Notes
 
-- Databricks secret scope `kumparan` dengan key `supabase_host`, `supabase_project_ref`, `supabase_pw`
-- Catalog `kumparan` sudah ada di Unity Catalog
+- Databricks secret scope `kumparan` with keys `supabase_host`, `supabase_project_ref`, `supabase_pw`
+- Catalog `kumparan` already exists in Unity Catalog
