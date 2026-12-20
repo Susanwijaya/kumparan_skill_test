@@ -25,11 +25,11 @@ Pipeline `articles` dari Supabase (Postgres) ke Databricks (Delta) dengan dua la
 | Script | Fungsi |
 |---|---|
 | `common.py` | Kumpulan fungsi yang dipakai semua notebook: koneksi ke Supabase, MERGE ke Delta, run log, dan lock |
-| `feeding_source.py` | Mengisi tabel source di Supabase dengan data uji (1 juta artikel, 2016 sampai sekarang). Bukan bagian pipeline |
-| `bronze/full_reload.py` | Memuat ulang bronze dari source per tahun. Dipakai untuk initial load dan sinkronisasi berkala (termasuk row yang sudah dihapus di source) |
-| `bronze/incremental.py` | Memuat perubahan source ke bronze. Jalan per jam (`hourly`) dan harian (`catchup`) |
-| `silver/full_reload.py` | Membangun ulang silver dari bronze |
-| `silver/incremental.py` | Menyinkronkan perubahan bronze ke silver |
+| `feeding_source.py` | Mengisi tabel source di Supabase dengan data uji (1 juta artikel, 2016 sampai sekarang). 
+| `bronze/full_reload.py` | Memuat ulang bronze dari source per tahun. Dipakai untuk initial load dan sinkronisasi berkala (termasuk row yang sudah hard delete di source) |
+| `bronze/incremental.py` | Memuat perubahan source ke bronze. Ada 2 mode :  jam (`hourly`) dan harian (`catchup`) | 
+| `silver/full_reload.py` | Membangun ulang silver dari bronze. Menghapus data dengan kolom deleted_at NOT NULL yang ada di bronze |
+| `silver/incremental.py` | Menyinkronkan perubahan bronze ke silver. Menghapus data dengan kolom deleted_at NOT NULL yang ada di bronze |
 
 ## Tabel
 
