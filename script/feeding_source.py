@@ -122,21 +122,3 @@ elif dbutils.widgets.get("reset") == "true":
     _argv.append("--reset")
 main(_argv)
 
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT count (*) FROM kumparan.bronze.articles 
-# MAGIC
-# MAGIC
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT count(*) FROM kumparan.bronze._stage_articles 
-# MAGIC
-# MAGIC
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT * FROM kumparan.bronze._run_log ORDER BY event_at DESC;
