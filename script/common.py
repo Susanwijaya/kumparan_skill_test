@@ -1,9 +1,11 @@
 # Databricks notebook source
-# Databricks notebook source
 """Shared helpers: config, koneksi Supabase, stage + MERGE ke Delta, run log.
 
-Semua script (incremental, full_reload, seed, simulate, evidence) pakai modul ini,
+Semua script (incremental, full_reload, delete_sweep, silver) pakai modul ini,
 jadi logic load-nya satu dan sama -> idempotent di semua jalur.
+
+Hard delete di source TIDAK menghapus row di bronze: row ditandai `_deleted_at`
+(waktu terdeteksi). Silver yang membuang row itu. Bronze tetap menyimpan historis.
 """
 import os
 from datetime import datetime, timezone
@@ -19,6 +21,7 @@ CATALOG = os.getenv("DWH_CATALOG", "kumparan")  # catalog Unity Catalog yang sud
 SCHEMA = os.getenv("DWH_SCHEMA", "bronze")
 TARGET = f"{CATALOG}.{SCHEMA}.articles"
 STAGE = f"{CATALOG}.{SCHEMA}._stage_articles"
+STAGE_IDS = f"{CATALOG}.{SCHEMA}._stage_ids"
 RUN_LOG = f"{CATALOG}.{SCHEMA}._run_log"
 
 UTC = timezone.utc
@@ -105,9 +108,12 @@ def ensure_objects(spark):
         CREATE TABLE IF NOT EXISTS {TARGET} (
             id BIGINT, title STRING, content STRING, published_at TIMESTAMP, author_id INT,
             created_at TIMESTAMP, updated_at TIMESTAMP, deleted_at TIMESTAMP,
-            _batch_id STRING, _loaded_at TIMESTAMP
+            _batch_id STRING, _loaded_at TIMESTAMP, _deleted_at TIMESTAMP
         ) USING DELTA
     """)
+    # tabel lama (sebelum ada hard-delete marker): tambah kolomnya
+    if "_deleted_at" not in spark.table(TARGET).columns:
+        spark.sql(f"ALTER TABLE {TARGET} ADD COLUMNS (_deleted_at TIMESTAMP)")
 
 
 def stage_write(spark, df):
@@ -117,12 +123,13 @@ def stage_write(spark, df):
 
 
 def delete_candidates(spark, lo, hi):
-    """Pengaman full reload: (jumlah row bronze di range, jumlah yang TIDAK ada di stage)."""
+    """Pengaman full reload: (jumlah row hidup di bronze pada range, jumlah yang TIDAK ada di stage)."""
     r = spark.sql(f"""
         SELECT count(*) AS in_range,
                coalesce(sum(CASE WHEN s.id IS NULL THEN 1 ELSE 0 END), 0) AS to_delete
         FROM {TARGET} t LEFT JOIN {STAGE} s ON s.id = t.id
-        WHERE t.published_at >= {sp_ts(lo)} AND t.published_at < {sp_ts(hi)}
+        WHERE t._deleted_at IS NULL
+          AND t.published_at >= {sp_ts(lo)} AND t.published_at < {sp_ts(hi)}
     """).first()
     return int(r["in_range"]), int(r["to_delete"])
 
@@ -131,19 +138,19 @@ def merge(spark, batch_id, only_if_newer, delete_range=None):
     """MERGE stage -> TARGET by id.
 
     only_if_newer : incremental/catchup -> jangan timpa row dengan versi lebih lama, dan jangan
-                    tulis ulang row yang isinya identik (row overlap). Row identik tidak di-UPDATE,
-                    jadi tidak dihitung 'updated' dan _loaded_at-nya tidak ter-refresh.
-    delete_range  : (lo, hi) HANYA untuk snapshot penuh (full_reload). Row di TARGET dalam range
-                    itu yang tidak ada di stage dihapus, artinya hard delete di source juga hilang
-                    di warehouse. Jangan dipakai untuk window incremental (bukan snapshot -> row
-                    lain ikut terhapus).
+                    tulis ulang row yang isinya identik. Pengecualian: row yang sudah ditandai
+                    `_deleted_at` tapi muncul lagi di source (id di-insert ulang) selalu di-update
+                    supaya hidup lagi.
+    delete_range  : (lo, hi) HANYA untuk snapshot penuh (full_reload). Row hidup di TARGET dalam
+                    range itu yang tidak ada di stage DITANDAI `_deleted_at` (bukan dihapus).
+                    Jumlahnya ikut terhitung di 'updated' (caller yang memisahkan).
     """
     set_cols = ", ".join(f"{col} = s.{col}" for col in COLS if col != "id")
-    meta = f"_batch_id = '{batch_id}', _loaded_at = current_timestamp()"
+    # row muncul di source -> pasti hidup: reset penanda hard delete
+    meta = f"_batch_id = '{batch_id}', _loaded_at = current_timestamp(), _deleted_at = NULL"
     if only_if_newer:
-        # null-safe (<=>) semua kolom selain id: UPDATE hanya kalau ada kolom yang berbeda
         same = " AND ".join(f"t.{col} <=> s.{col}" for col in COLS if col != "id")
-        cond = f"AND s.updated_at >= t.updated_at AND NOT ({same})"
+        cond = f"AND s.updated_at >= t.updated_at AND (t._deleted_at IS NOT NULL OR NOT ({same}))"
     else:
         cond = ""
     ins_cols = ", ".join(COLS + ["_batch_id", "_loaded_at"])
@@ -157,15 +164,52 @@ def merge(spark, batch_id, only_if_newer, delete_range=None):
     if delete_range:
         lo, hi = delete_range
         sql += f"""
-        WHEN NOT MATCHED BY SOURCE AND t.published_at >= {sp_ts(lo)} AND t.published_at < {sp_ts(hi)}
-             THEN DELETE
+        WHEN NOT MATCHED BY SOURCE AND t._deleted_at IS NULL
+             AND t.published_at >= {sp_ts(lo)} AND t.published_at < {sp_ts(hi)}
+             THEN UPDATE SET _deleted_at = current_timestamp(), _loaded_at = current_timestamp(),
+                             _batch_id = '{batch_id}'
         """
     r = spark.sql(sql).first().asDict()
     return {
         "inserted": r.get("num_inserted_rows", 0) or 0,
         "updated": r.get("num_updated_rows", 0) or 0,
-        "deleted": r.get("num_deleted_rows", 0) or 0,
     }
+
+
+def sweep_deleted(spark, batch_id, started, max_delete_pct=5.0):
+    """Deteksi hard delete ringan: bandingkan SET id source vs bronze (tanpa kolom lain).
+
+    Row hidup di bronze yang id-nya tidak ada di source ditandai `_deleted_at`.
+    `started` = waktu sweep mulai; row yang dimuat bronze setelahnya dilewati (belum ada di
+    snapshot id). Return (jumlah id source, row hidup di bronze, jumlah ditandai)."""
+    read_source(spark, f"SELECT id FROM {SOURCE_TABLE}") \
+        .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(STAGE_IDS)
+    n_src = spark.table(STAGE_IDS).count()
+    if n_src == 0:
+        raise RuntimeError("Source kosong, sweep dibatalkan. Cek source.")
+
+    scope = f"t._deleted_at IS NULL AND t._loaded_at < {sp_ts(started)}"
+    r = spark.sql(f"""
+        SELECT count(*) AS live,
+               coalesce(sum(CASE WHEN s.id IS NULL THEN 1 ELSE 0 END), 0) AS missing
+        FROM {TARGET} t LEFT JOIN {STAGE_IDS} s ON s.id = t.id
+        WHERE {scope}
+    """).first()
+    live, missing = int(r["live"]), int(r["missing"])
+    pct = (missing / live * 100) if live else 0.0
+    if pct > max_delete_pct:
+        raise RuntimeError(
+            f"Sweep akan menandai {missing:,}/{live:,} row ({pct:.1f}%) sebagai deleted, "
+            f"melebihi batas {max_delete_pct}%. Dibatalkan. Cek source."
+        )
+    if missing:
+        spark.sql(f"""
+            MERGE INTO {TARGET} t USING {STAGE_IDS} s ON t.id = s.id
+            WHEN NOT MATCHED BY SOURCE AND {scope}
+                 THEN UPDATE SET _deleted_at = current_timestamp(), _loaded_at = current_timestamp(),
+                                 _batch_id = '{batch_id}'
+        """)
+    return n_src, live, missing
 
 
 # ---------- run log (+ lock ringan) ----------
@@ -199,8 +243,13 @@ def is_running(spark, job, max_age_hours=3):
     return n > 0
 
 
+def running_job(spark, jobs):
+    """Nama job pertama dari `jobs` yang sedang jalan, atau None."""
+    return next((j for j in jobs if is_running(spark, j)), None)
+
+
 def row_counts(spark):
     src = read_source(spark, f"SELECT count(*) AS c FROM {SOURCE_TABLE}").first()["c"]
-    dwh = spark.table(TARGET).count()
-    print(f"[row_count] source={src:,} | warehouse={dwh:,} | diff={src - dwh:,}")
+    dwh = spark.sql(f"SELECT count(*) FROM {TARGET} WHERE _deleted_at IS NULL").first()[0]
+    print(f"[row_count] source={src:,} | warehouse(live)={dwh:,} | diff={src - dwh:,}")
     return src, dwh

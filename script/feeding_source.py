@@ -122,3 +122,35 @@ elif dbutils.widgets.get("reset") == "true":
     _argv.append("--reset")
 main(_argv)
 
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT count (*) FROM kumparan.bronze.articles 
+# MAGIC
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT count(*) FROM kumparan.bronze._stage_articles 
+# MAGIC
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT event_at, run_id, job, mode, status, rows_inserted, rows_updated, rows_deleted, src_count, dwh_count FROM kumparan.bronze._run_log ORDER BY event_at DESC;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT 'bronze' AS layer, id, title, published_at FROM kumparan.bronze.articles WHERE title LIKE 'Artikel tes baru 21:00'
+# MAGIC UNION ALL
+# MAGIC SELECT 'silver', id, title, published_at FROM kumparan.silver.articles WHERE title LIKE 'Artikel tes baru 21:00';
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT COUNT(*) AS total_rows, COUNT(DISTINCT id) AS distinct_ids,
+# MAGIC        COUNT(*) - COUNT(DISTINCT id) AS duplicate_rows
+# MAGIC FROM kumparan.bronze.articles;

@@ -8,11 +8,9 @@ c = types.SimpleNamespace(**{k: v for k, v in globals().items() if not k.startsw
 
 # COMMAND ----------
 
-
 import argparse
 import uuid
 from datetime import datetime, timedelta
-
 
 
 def main(argv=None):
@@ -26,8 +24,9 @@ def main(argv=None):
     c.ensure_objects(spark)
     run_id, job = uuid.uuid4().hex[:12], "bronze_incremental"
 
-    if c.is_running(spark, "bronze_full_reload"):
-        msg = "SKIP: bronze_full_reload sedang jalan"
+    other = c.running_job(spark, ("bronze_full_reload", "bronze_delete_sweep"))
+    if other:
+        msg = f"SKIP: {other} sedang jalan"
         print(msg)
         c.log_event(spark, run_id, job, args.mode, "skipped", message=msg)
         return
@@ -71,27 +70,3 @@ dbutils.widgets.text("catchup_days", "3")
 main(["--mode", dbutils.widgets.get("mode"),
       "--overlap-minutes", dbutils.widgets.get("overlap_minutes"),
       "--catchup-days", dbutils.widgets.get("catchup_days")])
-
-# COMMAND ----------
-
-# One-time load: Supabase -> kumparan.bronze.articles (semua data sampai sekarang)
-# %run ./common   (di cell terpisah)
-
-# from datetime import datetime
-
-# spark = get_spark()
-# ensure_objects(spark)
-
-# now = datetime.now(UTC)
-# first = read_source(spark, f"SELECT min(published_at) AS m FROM {SOURCE_TABLE}").first()["m"]
-
-# for y in range(to_utc(first).year, now.year + 1):
-#     lo = datetime(y, 1, 1, tzinfo=UTC)
-#     hi = now if y == now.year else datetime(y + 1, 1, 1, tzinfo=UTC)
-#     sql = (f"SELECT {COLS_SQL} FROM {SOURCE_TABLE} "
-#            f"WHERE published_at >= {pg_ts(lo)} AND published_at < {pg_ts(hi)}")
-#     n = stage_write(spark, read_source(spark, sql))
-#     m = merge(spark, f"onetime_{y}", only_if_newer=False)
-#     print(f"[{y}] extracted={n:,} inserted={m['inserted']:,} updated={m['updated']:,}")
-
-# src, dwh = row_counts(spark)
